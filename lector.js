@@ -81,7 +81,12 @@
     return { d: x.getImageData(0, 0, w, h).data, w, h, W, H };
   }
 
-  /* ---------- 3. Detectar viñetas (corte recursivo por calles en blanco) ---------- */
+  /* ---------- 3. Detectar viñetas ----------
+   * a) Se rellena el blanco conectado con el borde de la página: eso son las calles.
+   *    El blanco dentro de una viñeta (cielo, globos) queda encerrado por su marco y no cuenta.
+   * b) Corte recursivo por filas/columnas que son "casi todo calle" (un globo puede taparla en parte).
+   * c) Si un trozo ya no se puede cortar en recto, se separan sus manchas de dibujo sueltas.
+   */
   function detect(px) {
     const { d, w, h } = px, n = w * h;
     const L = new Uint8Array(n);
@@ -95,33 +100,64 @@
     let med = 255;
     for (let v = 0, a = 0; v < 256; v++) { a += hist[v]; if (a >= cnt / 2) { med = v; break; } }
     const light = med >= 128;
-    const ink = new Uint8Array(n);
-    for (let i = 0; i < n; i++) ink[i] = light ? (L[i] < med - 45 ? 1 : 0) : (L[i] > med + 45 ? 1 : 0);
 
-    const gap = Math.max(2, Math.round(Math.min(w, h) * 0.008));
+    const TH = Object.assign({ bg: 30, f: 0.6, e: 0.5, fill: 0.2, sfill: 0.45, small: 0.06, cover: 0.85, blob: 0.9, pa: 0.04 }, window.__vinetasTH || {});
+
+    // a) Calles: relleno desde el borde por píxeles de color fondo
+    const G = new Uint8Array(n), st = new Int32Array(n);
+    let sp = 0;
+    const isBg = i => light ? L[i] >= med - TH.bg : L[i] <= med + TH.bg;
+    const push = i => { if (!G[i] && isBg(i)) { G[i] = 1; st[sp++] = i; } };
+    for (let x = 0; x < w; x++) { push(x); push(n - w + x); }
+    for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+    while (sp) {
+      const i = st[--sp], x = i % w;
+      if (x > 0) push(i - 1);
+      if (x < w - 1) push(i + 1);
+      if (i >= w) push(i - w);
+      if (i < n - w) push(i + w);
+    }
+
+    const gap = Math.max(2, Math.round(Math.min(w, h) * 0.006));
     const tall = h > w * 2.2; // webtoon
-    const minW = w * 0.12, minH = tall ? w * 0.3 : h * 0.06;
+    const minW = w * 0.1, minH = tall ? w * 0.3 : h * 0.05;
+    const minArea = n * 0.012;
 
+    // Perfil de una zona: fracción de calle por línea y en los dos extremos de la línea
     function prof(r, rows) {
       const [x0, y0, x1, y1] = r;
-      const p = new Float32Array(rows ? y1 - y0 : x1 - x0);
+      const len = rows ? y1 - y0 : x1 - x0, span = rows ? x1 - x0 : y1 - y0;
+      const e = Math.max(1, Math.round(span * 0.06));
+      const f = new Float32Array(len), a = new Float32Array(len), b = new Float32Array(len);
       for (let y = y0; y < y1; y++) {
         const o = y * w;
-        if (rows) { let s = 0; for (let x = x0; x < x1; x++) s += ink[o + x]; p[y - y0] = s; }
-        else for (let x = x0; x < x1; x++) p[x - x0] += ink[o + x];
+        for (let x = x0; x < x1; x++) {
+          const g = G[o + x], k = rows ? y - y0 : x - x0, t = rows ? x - x0 : y - y0;
+          f[k] += g;
+          if (t < e) a[k] += g;
+          if (t >= span - e) b[k] += g;
+        }
       }
-      return { p, lim: Math.max(1, (rows ? x1 - x0 : y1 - y0) * 0.003) };
+      for (let k = 0; k < len; k++) { f[k] /= span; a[k] /= e; b[k] /= e; }
+      return { f, a, b };
     }
-    function runs({ p, lim }) {
+    const gutter = (P, k) => P.f[k] >= TH.f && P.a[k] >= TH.e && P.b[k] >= TH.e;
+    function fillOf(r) { // parte de la zona que no es calle
+      let s = 0;
+      for (let y = r[1]; y < r[3]; y++) for (let x = r[0], o = y * w; x < r[2]; x++) s += G[o + x];
+      return 1 - s / Math.max(1, (r[2] - r[0]) * (r[3] - r[1]));
+    }
+
+    function runs(P) { // tramos que no son calle, separados por calles de al menos `gap`
       const segs = [];
-      let st = -1, last = -1;
-      for (let i = 0; i < p.length; i++) {
-        if (p[i] <= lim) continue;
-        if (st < 0) st = i;
-        else if (i - last - 1 >= gap) { segs.push([st, last + 1]); st = i; }
-        last = i;
+      let s = -1, last = -1;
+      for (let k = 0; k < P.f.length; k++) {
+        if (gutter(P, k)) continue;
+        if (s < 0) s = k;
+        else if (k - last - 1 >= gap) { segs.push([s, last + 1]); s = k; }
+        last = k;
       }
-      if (st >= 0) segs.push([st, last + 1]);
+      if (s >= 0) segs.push([s, last + 1]);
       return segs;
     }
     function mergeSmall(segs, min) {
@@ -137,26 +173,110 @@
       }
       return segs;
     }
-    function trim(r) {
-      const pr = runs(prof(r, true)), pc = runs(prof(r, false));
-      if (!pr.length || !pc.length) return null;
-      return [r[0] + pc[0][0], r[1] + pr[0][0], r[0] + pc[pc.length - 1][1], r[1] + pr[pr.length - 1][1]];
+    function trim(r) { // recortar las líneas que son calle pura
+      const edge = (P, span) => {
+        const full = 1 - 2 / span;
+        let s = 0, e = P.f.length;
+        while (s < e && P.f[s] > full) s++;
+        while (e > s && P.f[e - 1] > full) e--;
+        return [s, e];
+      };
+      const [r0, r1] = edge(prof(r, true), r[2] - r[0]), [c0, c1] = edge(prof(r, false), r[3] - r[1]);
+      if (r1 - r0 < 4 || c1 - c0 < 4) return null;
+      return [r[0] + c0, r[1] + r0, r[0] + c1, r[1] + r1];
+    }
+
+    // c) Manchas sueltas (componentes conexos de lo que no es calle)
+    const lab = new Int32Array(n), comps = [];
+    for (let i0 = 0; i0 < n; i0++) {
+      if (G[i0] || lab[i0]) continue;
+      const id = comps.length + 1, c = { x0: w, y0: h, x1: 0, y1: 0, a: 0 };
+      lab[i0] = id; st[0] = i0; sp = 1;
+      while (sp) {
+        const i = st[--sp], x = i % w, y = (i - x) / w;
+        c.a++;
+        if (x < c.x0) c.x0 = x; if (x >= c.x1) c.x1 = x + 1;
+        if (y < c.y0) c.y0 = y; if (y >= c.y1) c.y1 = y + 1;
+        if (x > 0 && !G[i - 1] && !lab[i - 1]) { lab[i - 1] = id; st[sp++] = i - 1; }
+        if (x < w - 1 && !G[i + 1] && !lab[i + 1]) { lab[i + 1] = id; st[sp++] = i + 1; }
+        if (y > 0 && !G[i - w] && !lab[i - w]) { lab[i - w] = id; st[sp++] = i - w; }
+        if (y < h - 1 && !G[i + w] && !lab[i + w]) { lab[i + w] = id; st[sp++] = i + w; }
+      }
+      comps.push(c);
+    }
+    const big = comps.filter(c => c.a >= minArea).map(c => Object.assign([c.x0, c.y0, c.x1, c.y1], { fill: c.a / ((c.x1 - c.x0) * (c.y1 - c.y0)), area: c.a }));
+    const areaOf = r => Math.max(0, r[2] - r[0]) * Math.max(0, r[3] - r[1]);
+    const inter = (p, q) => areaOf([Math.max(p[0], q[0]), Math.max(p[1], q[1]), Math.min(p[2], q[2]), Math.min(p[3], q[3])]);
+    const union = (p, q) => [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[2], q[2]), Math.max(p[3], q[3])];
+    const dist = (p, q) => Math.hypot(Math.max(0, p[0] - q[2], q[0] - p[2]), Math.max(0, p[1] - q[3], q[1] - p[3]));
+    function blobs(r) {
+      const inR = big.filter(b => inter(b, r) >= areaOf(b) * 0.8)
+        .map(b => Object.assign([Math.max(b[0], r[0]), Math.max(b[1], r[1]), Math.min(b[2], r[2]), Math.min(b[3], r[3])], { fill: b.fill, area: b.area }));
+      // Cuenta como viñeta una mancha grande, o una pequeña con forma de cuadro; el resto (globos sueltos) se pega a una viñeta
+      const isPanel = b => b.area >= n * TH.pa || b.fill >= TH.blob;
+      const bs = inR.filter(isPanel), loose = inR.filter(b => !isPanel(b));
+      for (let again = true; again && bs.length > 1;) { // juntar cuadros que se solapan mucho
+        again = false;
+        for (let i = 0; i < bs.length && !again; i++) for (let j = i + 1; j < bs.length && !again; j++) {
+          if (inter(bs[i], bs[j]) > 0.3 * Math.min(areaOf(bs[i]), areaOf(bs[j]))) { bs[i] = union(bs[i], bs[j]); bs.splice(j, 1); again = true; }
+        }
+      }
+      if (!bs.length) return [];
+      // Globos y dibujos sin marco: se pegan a la viñeta más cercana para no perder su texto
+      for (const l of loose) {
+        let best = 0, bd = Infinity;
+        bs.forEach((b, i) => { const dd = inter(b, l) > 0 ? -inter(b, l) : dist(b, l); if (dd < bd) { bd = dd; best = i; } });
+        bs[best] = union(bs[best], l);
+      }
+      return bs;
+    }
+
+    const leavesOf = nd => { const out = []; (function lv(q) { if (!q) return; if (q.kids && q.kids.length) q.kids.forEach(lv); else out.push(q.r); })(nd); return out; };
+    function covered(node) { return coverOk(node.r, leavesOf(node)); }
+    function coverOk(r, leaves) { // ¿las viñetas cubren casi todo el dibujo de la zona r?
+      let tot = 0, cov = 0;
+      for (let y = r[1]; y < r[3]; y++) for (let x = r[0], o = y * w; x < r[2]; x++) {
+        if (G[o + x]) continue;
+        tot++;
+        if (leaves.some(q => x >= q[0] && x < q[2] && y >= q[1] && y < q[3])) cov++;
+      }
+      return !tot || cov >= tot * TH.cover;
     }
     function cut(r, depth) {
       r = trim(r);
       if (!r) return null;
       const node = { r };
-      if (depth < 8) {
-        for (const rows of [true, false]) {
-          const segs = mergeSmall(runs(prof(r, rows)), rows ? minH : minW);
-          if (segs.length < 2) continue;
-          node.axis = rows ? 'rows' : 'cols';
-          node.kids = segs.map(([a, b]) => cut(rows ? [r[0], r[1] + a, r[2], r[1] + b] : [r[0] + a, r[1], r[0] + b, r[3]], depth + 1)).filter(Boolean);
-          break;
+      if (depth > 9) return node;
+      for (const rows of [true, false]) {
+        let segs = mergeSmall(runs(prof(r, rows)), rows ? minH : minW);
+        const seg = ([a, b]) => rows ? [r[0], r[1] + a, r[2], r[1] + b] : [r[0] + a, r[1], r[0] + b, r[3]];
+        for (let k; segs.length > 1 && (k = segs.findIndex(sg => { const t = trim(seg(sg)); if (!t) return true;
+          const fl = fillOf(t);
+          return fl < TH.fill || (areaOf(t) < n * TH.small && fl < TH.sfill); })) >= 0;) {
+          const gp = k > 0 ? segs[k][0] - segs[k - 1][1] : Infinity;
+          const gn = k < segs.length - 1 ? segs[k + 1][0] - segs[k][1] : Infinity;
+          const a = Math.min(k, gp <= gn ? k - 1 : k + 1);
+          segs.splice(a, 2, [segs[a][0], segs[a + 1][1]]);
         }
+        if (segs.length < 2) continue;
+        node.axis = rows ? 'rows' : 'cols';
+        const parts = segs.map(sg => ({ z: seg(sg), nd: cut(seg(sg), depth + 1) }));
+        // Dibujo muy claro (casi blanco): si el recorte se come más de la mitad del trozo, usar el trozo entero
+        for (const p of parts) if (p.nd && !p.nd.kids && areaOf(p.nd.r) < areaOf(p.z) * 0.5) p.nd.r = p.z;
+        node.kids = parts.map(p => p.nd).filter(Boolean);
+        if (parts.every(p => coverOk(p.z, leavesOf(p.nd)))) return node;
+        delete node.axis; delete node.kids;
+        break;
+      }
+      const bs = blobs(r);
+      if (bs.length > 1 && bs.every(b => areaOf(b) < areaOf(r) * 0.9)) {
+        node.axis = 'free';
+        node.kids = bs.map(b => ({ r: b }));
+        if (!covered(node)) { delete node.axis; delete node.kids; }
       }
       return node;
     }
+
     const root = cut([0, 0, w, h], 0);
     const sx = px.W / w, sy = px.H / h;
     (function sc(nd) {
@@ -167,10 +287,22 @@
     return root;
   }
 
+  // Orden de lectura de viñetas sueltas: por franjas de arriba abajo, y en cada franja según el sentido
+  function sortFree(kids, rtl) {
+    const ks = kids.slice().sort((p, q) => p.r[1] - q.r[1]), bands = [];
+    for (const k of ks) {
+      const b = bands[bands.length - 1], hgt = k.r[3] - k.r[1];
+      if (b && k.r[1] < b.bottom - hgt * 0.5) { b.items.push(k); b.bottom = Math.max(b.bottom, k.r[3]); }
+      else bands.push({ bottom: k.r[3], items: [k] });
+    }
+    const cx = k => (k.r[0] + k.r[2]) / 2;
+    return bands.flatMap(b => b.items.sort((p, q) => rtl ? cx(q) - cx(p) : cx(p) - cx(q)));
+  }
+
   function flatten(nd, rtl) {
     if (!nd) return [];
     if (!nd.kids || !nd.kids.length) return [nd.r];
-    const k = nd.axis === 'cols' && rtl ? nd.kids.slice().reverse() : nd.kids;
+    const k = nd.axis === 'free' ? sortFree(nd.kids, rtl) : nd.axis === 'cols' && rtl ? nd.kids.slice().reverse() : nd.kids;
     return k.flatMap(c => flatten(c, rtl));
   }
 
